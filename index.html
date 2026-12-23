@@ -34,7 +34,7 @@ void main(){gl_Position=m*vec4(p,1.);gl_PointSize=sz;c=col;}`,
 void main(){if(round_>0.5){vec2 d=gl_PointCoord-.5;float r=length(d);if(r>.5)discard;
 gl_FragColor=vec4(r>.36?vec3(0.):c,1.);}else gl_FragColor=vec4(c,1.);}`);
 const loc={p:gl.getAttribLocation(P,'p'),col:gl.getAttribLocation(P,'col'),m:gl.getUniformLocation(P,'m'),sz:gl.getUniformLocation(P,'sz'),r:gl.getUniformLocation(P,'round_')};
-let pts=[],bounds=null,cam={yaw:0.6,pitch:0.8,dist:200,tx:0,ty:0,tz:0};
+let topY=0,pts=[],bounds=null,cam={yaw:0.6,pitch:0.8,dist:200,tx:0,ty:0,tz:0};
 let ptBuf=gl.createBuffer(),lnBuf=gl.createBuffer(),nPts=0,nLn=0;
 function ramp(t){t=Math.max(0,Math.min(1,t));const s=[[.2,.3,.8],[.1,.7,.8],[.3,.8,.3],[.95,.9,.3],[.8,.3,.2]];
  const x=t*4,i=Math.min(3,Math.floor(x)),f=x-i;return s[i].map((v,k)=>v+(s[i+1][k]-v)*f)}
@@ -67,7 +67,7 @@ function ctr(){return[(bounds.e0+bounds.e1)/2,(bounds.n0+bounds.n1)/2,(bounds.z0
 function rebuild(){
  if(!bounds)return;const ex=+$('ex').value,cs=+$('cs').value,reach=+$('rc').value;
  $('exv').textContent=ex;$('csv').textContent=cs;$('rv').textContent=reach;
- const [ce,cn,cz]=ctr(),zr=Math.max(bounds.z1-bounds.z0,0.01);
+ const [ce,cn,cz]=ctr(),zr=Math.max(bounds.z1-bounds.z0,0.01);topY=(bounds.z1-cz)*ex;
  const X=p=>[p[0]-ce,p[2]*0+ (p[2]-cz)*ex,-(p[1]-cn)]; // x east, y up, z = -north
  // points
  const pd=new Float32Array(pts.length*6);
@@ -95,6 +95,8 @@ function draw(){
  const dpr=devicePixelRatio||1,w=cv.clientWidth*dpr|0,h=cv.clientHeight*dpr|0;if(cv.width!=w||cv.height!=h){cv.width=w;cv.height=h}
  gl.viewport(0,0,w,h);gl.clearColor(.08,.1,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);
  if(!bounds){requestAnimationFrame(draw);return}
+ // never let the camera go below the highest ground: keeps the view from underneath impossible
+ const need=Math.min(1,(topY-cam.ty+2)/cam.dist);cam.pitch=Math.min(1.57,Math.max(cam.pitch,0.12,Math.asin(Math.max(0,need))));
  const f=1/Math.tan(0.4),asp=w/h,n=0.5,fa=cam.dist*20+1000;
  const pr=new Float32Array([f/asp,0,0,0, 0,f,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0]);
  const cy=Math.cos(cam.yaw),sy=Math.sin(cam.yaw),cp=Math.cos(cam.pitch),sp=Math.sin(cam.pitch);
@@ -122,7 +124,7 @@ cv.onpointermove=e=>{
  if(ptrs.has(e.pointerId))ptrs.set(e.pointerId,[e.clientX,e.clientY]);
  if(drag.pan){const k=cam.dist/cv.clientHeight*1.1,cy=Math.cos(cam.yaw),sy=Math.sin(cam.yaw);
   const kp=k*Math.max(0.15,Math.sin(cam.pitch));cam.tx+=-dx*k*cy+dy*kp*-sy;cam.tz+=dx*k*sy+dy*kp*-cy;}
- else{cam.yaw+=dx*0.006;cam.pitch=Math.max(0.05,Math.min(1.57,cam.pitch+dy*0.006))}};
+ else{cam.yaw+=dx*0.006;cam.pitch=Math.max(0.12,Math.min(1.57,cam.pitch+dy*0.006))}};
 cv.oncontextmenu=e=>e.preventDefault();
 cv.onwheel=e=>{e.preventDefault();cam.dist=Math.max(5,cam.dist*Math.exp(e.deltaY*0.0012))};
 cv.ondblclick=()=>{if(bounds){cam={yaw:0.6,pitch:0.8,dist:Math.max(bounds.e1-bounds.e0,bounds.n1-bounds.n0,20)*1.4,tx:0,ty:0,tz:0}}};
