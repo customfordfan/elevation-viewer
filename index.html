@@ -19,23 +19,30 @@ button{padding:6px 10px;margin:2px 4px 2px 0;border-radius:6px;border:0;backgrou
  <label>Grid spacing: <span id="csv">2</span> m<input type="range" id="cs" min="0.5" max="10" step="0.5" value="2"></label>
  <label>Reach of the guess: <span id="rv">10</span> m<input type="range" id="rc" min="3" max="40" step="1" value="10"></label>
  <label><input type="checkbox" id="showpts" checked> Recorded points</label>
- <label><input type="checkbox" id="showgrid" checked> Guessed grid</label>
+ <label><input type="checkbox" id="showgrid" checked> Guessed grid (blocks on a level floor)</label>
+ <hr style="border:0;border-top:1px solid #456;margin:10px 0 4px">
+ <b>Live tractor</b><br>
+ <input id="host" value="localhost:5174" style="width:150px"> <button id="live">Connect</button>
+ <label><input type="checkbox" id="follow" checked> Follow the tractor</label>
+ <div id="livest" style="color:#9ab">Not connected.</div>
  <div id="info">Drag: turn. Right-drag / Shift-drag: slide. Wheel / pinch: zoom. Double-click: reset view.<br>Dots = recorded. Grid = guess.</div>
 </div>
 <div id="drop">Drop an elevation.csv here</div>
 <script>
-const cv=document.getElementById('c'),gl=cv.getContext('webgl',{antialias:true});
+const cv=document.getElementById('c'),gl=cv.getContext("webgl",{antialias:true,depth:true});
 const $=id=>document.getElementById(id);
 function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o}
 function prog(v,f){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);return p}
-const P=prog(`attribute vec3 p;attribute vec3 col;uniform mat4 m;uniform float sz;varying vec3 c;
-void main(){gl_Position=m*vec4(p,1.);gl_PointSize=sz;c=col;}`,
+const P=prog(`attribute vec3 p;attribute vec3 col;uniform mat4 m;uniform float sz;uniform float lift;varying vec3 c;
+void main(){gl_Position=m*vec4(p+vec3(0.,lift,0.),1.);gl_PointSize=sz;c=col;}`,
 `precision mediump float;varying vec3 c;uniform float round_;
 void main(){if(round_>0.5){vec2 d=gl_PointCoord-.5;float r=length(d);if(r>.5)discard;
 gl_FragColor=vec4(r>.36?vec3(0.):c,1.);}else gl_FragColor=vec4(c,1.);}`);
-const loc={p:gl.getAttribLocation(P,'p'),col:gl.getAttribLocation(P,'col'),m:gl.getUniformLocation(P,'m'),sz:gl.getUniformLocation(P,'sz'),r:gl.getUniformLocation(P,'round_')};
+const loc={p:gl.getAttribLocation(P,'p'),col:gl.getAttribLocation(P,'col'),m:gl.getUniformLocation(P,'m'),sz:gl.getUniformLocation(P,'sz'),lift:gl.getUniformLocation(P,'lift'),r:gl.getUniformLocation(P,'round_')};
 let topY=0,pts=[],bounds=null,cam={yaw:0.6,pitch:0.8,dist:200,tx:0,ty:0,tz:0};
 let ptBuf=gl.createBuffer(),lnBuf=gl.createBuffer(),nPts=0,nLn=0;
+let blBuf=gl.createBuffer(),nBl=0,olBuf=gl.createBuffer(),nOl=0,flBuf=gl.createBuffer(),trBuf=gl.createBuffer(),tkBuf=gl.createBuffer(),nTr=0;
+let G=null,GN=null,tractor=null,trail=[],lastY=0;
 function ramp(t){t=Math.max(0,Math.min(1,t));const s=[[.2,.3,.8],[.1,.7,.8],[.3,.8,.3],[.95,.9,.3],[.8,.3,.2]];
  const x=t*4,i=Math.min(3,Math.floor(x)),f=x-i;return s[i].map((v,k)=>v+(s[i+1][k]-v)*f)}
 function agRow(line){ // AgOpenGPS Elevation.txt: lat,lon,elev,quality,easting,northing,heading,roll; N2 numbers may hold thousands commas
@@ -84,11 +91,34 @@ function rebuild(){
   for(let dj=-rr;dj<=rr;dj++)for(let di=-rr;di<=rr;di++){const l=hash.get((ci+di)+','+(cj+dj));if(!l)continue;
    for(const q of l){const d2=(pts[q][0]-e)**2+(pts[q][1]-n)**2;if(d2>reach*reach)continue;near=true;const w=1/(d2+0.25);sw+=w;sz+=w*pts[q][2]}}
   if(near)g[j*nx+i]=sz/sw}
+ G=g;GN={nx,ny,cs};
+ const floorY=(bounds.z0-cz)*ex-Math.max(2,0.12*zr*ex);
+ // level floor under the whole recorded area
+ {const x0=bounds.e0-ce-cs,x1=bounds.e1-ce+cs,z0=-(bounds.n1-cn)-cs,z1=-(bounds.n0-cn)+cs,c=[.2,.22,.26];
+  const fd=new Float32Array([x0,floorY,z0,...c,x1,floorY,z0,...c,x1,floorY,z1,...c,x0,floorY,z0,...c,x1,floorY,z1,...c,x0,floorY,z1,...c]);
+  gl.bindBuffer(gl.ARRAY_BUFFER,flBuf);gl.bufferData(gl.ARRAY_BUFFER,fd,gl.STATIC_DRAW)}
+ // each guessed cell is a block from the floor up to its height
+ const T=[],O=[],h=cs/2,has=(i,j)=>i>=0&&j>=0&&i<nx&&j<ny&&!isNaN(g[j*nx+i]);
+ const hy=(i,j)=>(g[j*nx+i]-cz)*ex;
+ const quad=(a,b,c,d,col)=>{for(const v of [a,b,c,a,c,d])T.push(v[0],v[1],v[2],col[0],col[1],col[2])};
+ for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){if(!has(i,j))continue;
+  const y=hy(i,j),col=ramp((g[j*nx+i]-bounds.z0)/zr),cx=bounds.e0+i*cs-ce,czz=-(bounds.n0+j*cs-cn);
+  const x0=cx-h,x1=cx+h,z0=czz-h,z1=czz+h,sd=col.map(v=>v*.5);
+  quad([x0,y,z0],[x0,y,z1],[x1,y,z1],[x1,y,z0],col);
+  const dk=col.map(v=>v*.3);
+  O.push(x0,y,z0,...dk,x1,y,z0,...dk,x1,y,z0,...dk,x1,y,z1,...dk,x1,y,z1,...dk,x0,y,z1,...dk,x0,y,z1,...dk,x0,y,z0,...dk);
+  const side=(ni,nj,A,B,C,D)=>{const yb=has(ni,nj)?Math.min(y,hy(ni,nj)):floorY;if(yb>=y)return;
+   quad([A[0],yb,A[1]],[B[0],yb,B[1]],[C[0],y,C[1]],[D[0],y,D[1]],sd)};
+  side(i+1,j,[x1,z0],[x1,z1],[x1,z1],[x1,z0]);side(i-1,j,[x0,z1],[x0,z0],[x0,z0],[x0,z1]);
+  side(i,j+1,[x1,z1],[x0,z1],[x0,z1],[x1,z1]);side(i,j-1,[x0,z0],[x1,z0],[x1,z0],[x0,z0])}
+ const td=new Float32Array(T);gl.bindBuffer(gl.ARRAY_BUFFER,blBuf);gl.bufferData(gl.ARRAY_BUFFER,td,gl.STATIC_DRAW);nBl=td.length/6;
+ const od=new Float32Array(O);gl.bindBuffer(gl.ARRAY_BUFFER,olBuf);gl.bufferData(gl.ARRAY_BUFFER,od,gl.STATIC_DRAW);nOl=od.length/6;
+ nLn=0;
  const L=[];const add=(i,j)=>{const z=g[j*nx+i],p=[bounds.e0+i*cs,bounds.n0+j*cs,z],v=X(p),c=ramp((z-bounds.z0)/zr).map(x=>x*.75);L.push(v[0],v[1],v[2],c[0],c[1],c[2])};
  for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){if(isNaN(g[j*nx+i]))continue;
   if(i+1<nx&&!isNaN(g[j*nx+i+1])){add(i,j);add(i+1,j)}
   if(j+1<ny&&!isNaN(g[(j+1)*nx+i])){add(i,j);add(i,j+1)}}
- const ld=new Float32Array(L);gl.bindBuffer(gl.ARRAY_BUFFER,lnBuf);gl.bufferData(gl.ARRAY_BUFFER,ld,gl.STATIC_DRAW);nLn=ld.length/6;
+ const ld=new Float32Array(L);gl.bindBuffer(gl.ARRAY_BUFFER,lnBuf);gl.bufferData(gl.ARRAY_BUFFER,ld,gl.STATIC_DRAW);nLn=0;
  $('info').innerHTML=`${pts.length} recorded points, ${(bounds.e1-bounds.e0).toFixed(0)} × ${(bounds.n1-bounds.n0).toFixed(0)} m, height ${bounds.z0.toFixed(1)} to ${bounds.z1.toFixed(1)} m.<br>Dots = recorded. Grid = guess.<br>Drag: turn. Right-drag/Shift-drag: slide. Wheel: zoom.`}
 function mul(a,b){const o=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
 function draw(){
@@ -97,20 +127,28 @@ function draw(){
  if(!bounds){requestAnimationFrame(draw);return}
  // never let the camera go below the highest ground: keeps the view from underneath impossible
  const need=Math.min(1,(topY-cam.ty+2)/cam.dist);cam.pitch=Math.min(1.57,Math.max(cam.pitch,0.12,Math.asin(Math.max(0,need))));
- const f=1/Math.tan(0.4),asp=w/h,n=0.5,fa=cam.dist*20+1000;
+ const f=1/Math.tan(0.4),asp=w/h,n=Math.max(0.5,cam.dist*0.02),fa=cam.dist*20+1000;
  const pr=new Float32Array([f/asp,0,0,0, 0,f,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0]);
  const cy=Math.cos(cam.yaw),sy=Math.sin(cam.yaw),cp=Math.cos(cam.pitch),sp=Math.sin(cam.pitch);
  // view = translate(0,0,-dist) * rotX(-(pitch-90deg... )) * rotY(yaw) * translate(-target)
  const ry=new Float32Array([cy,0,sy,0, 0,1,0,0, -sy,0,cy,0, 0,0,0,1]);
- const rx=new Float32Array([1,0,0,0, 0,sp,-cp,0, 0,cp,sp,0, 0,0,0,1]); // pitch 90deg = top-down
+ const rx=new Float32Array([1,0,0,0, 0,cp,sp,0, 0,-sp,cp,0, 0,0,0,1]); // pitch = angle above the horizon: 90deg = straight down, camera always above
  const tr=(x,y,z)=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1]);
  let m=mul(pr,mul(tr(0,0,-cam.dist),mul(rx,mul(ry,tr(-cam.tx,-cam.ty,-cam.tz)))));
  gl.useProgram(P);gl.uniformMatrix4fv(loc.m,false,m);
  const bind=b=>{gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.enableVertexAttribArray(loc.p);gl.enableVertexAttribArray(loc.col);
   gl.vertexAttribPointer(loc.p,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(loc.col,3,gl.FLOAT,false,24,12)};
- if($('showgrid').checked&&nLn){bind(lnBuf);gl.uniform1f(loc.r,0);gl.drawArrays(gl.LINES,0,nLn)}
- if($('showpts').checked&&nPts){bind(ptBuf);gl.uniform1f(loc.r,1);
-  gl.uniform1f(loc.sz,Math.max(5,Math.min(14,2000/cam.dist*dpr*1.5)));gl.drawArrays(gl.POINTS,0,nPts)}
+ gl.uniform1f(loc.lift,0);
+ if($('showgrid').checked&&nBl){
+  bind(flBuf);gl.uniform1f(loc.r,0);gl.drawArrays(gl.TRIANGLES,0,6);
+  gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1);
+  bind(blBuf);gl.drawArrays(gl.TRIANGLES,0,nBl);gl.disable(gl.POLYGON_OFFSET_FILL);
+  bind(olBuf);gl.drawArrays(gl.LINES,0,nOl)}
+ const lift=Math.max(0.4,cam.dist*0.004);
+ if($('showpts').checked&&nPts){bind(ptBuf);gl.uniform1f(loc.r,1);gl.uniform1f(loc.lift,lift);
+  gl.uniform1f(loc.sz,Math.max(5,Math.min(10,1500/cam.dist*dpr*1.5)));gl.drawArrays(gl.POINTS,0,nPts)}
+ gl.uniform1f(loc.lift,0);
+ if(tractor)drawTractor(bind,lift);
  requestAnimationFrame(draw)}
 // input
 let drag=null;const ptrs=new Map();let pinch=0;
@@ -135,5 +173,46 @@ addEventListener('dragover',e=>e.preventDefault());
 addEventListener('drop',e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)f.text().then(parse)});
 $('demo').onclick=()=>{const a=[];for(let k=0;k<30;k++){const n=k*8;for(let e=0;e<=300;e+=3){
  const z=100+8*Math.sin(e/60)+6*Math.cos(n/50)+0.02*e;a.push([e,n,z])}}setPoints(a)};
+
+// ---- live tractor from AgOpenWeb (watch-only link: frame type 2 = Tick: i64 scene version, f64 east, f64 north, f32 heading (rad, 0 = north), f32 speed)
+let sock=null,retry=null;
+function groundY(e,n){ // height under the tractor: the guessed block, else the nearest one within a few cells
+ if(!G)return lastY;const [ce,cn,cz]=ctr(),ex=+$('ex').value,{nx,ny,cs}=GN;
+ const ci=Math.round((e-bounds.e0)/cs),cj=Math.round((n-bounds.n0)/cs);
+ for(let r=0;r<=4;r++)for(let dj=-r;dj<=r;dj++)for(let di=-r;di<=r;di++){const i=ci+di,j=cj+dj;
+  if(i>=0&&j>=0&&i<nx&&j<ny&&!isNaN(G[j*nx+i]))return lastY=(G[j*nx+i]-cz)*ex}
+ return lastY}
+function onFrame(buf){const dv=new DataView(buf);if(dv.byteLength<33||dv.getUint8(0)!==2)return;
+ const e=dv.getFloat64(9,true),n=dv.getFloat64(17,true),hd=dv.getFloat32(25,true),sp=dv.getFloat32(29,true);
+ if(!isFinite(e)||!isFinite(n))return;tractor={e,n,hd,sp};
+ const last=trail[trail.length-1];if(!last||Math.hypot(e-last[0],n-last[1])>0.5){trail.push([e,n]);if(trail.length>1500)trail.shift()}
+ $('livest').textContent=`Live: E ${e.toFixed(1)}, N ${n.toFixed(1)}, ${(sp*3.6).toFixed(1)} km/h`+(bounds&&(e<bounds.e0-100||e>bounds.e1+100||n<bounds.n0-100||n>bounds.n1+100)?' (outside this map: is it the same field?)':'')}
+function connect(){
+ if(sock){sock.onclose=null;sock.close();sock=null}clearTimeout(retry);
+ const host=$('host').value.trim();$('livest').textContent='Connecting to '+host+' …';
+ try{sock=new WebSocket('ws://'+host+'/ws')}catch(x){$('livest').textContent='Could not open: '+x.message;return}
+ sock.binaryType='arraybuffer';sock.onmessage=e=>{if(e.data instanceof ArrayBuffer)onFrame(e.data)};
+ sock.onerror=()=>{$('livest').textContent='No connection to '+host+' (is AgOpenWeb running on this tablet?)'};
+ sock.onclose=()=>{tractor=null;if($('live').dataset.on==='1')retry=setTimeout(connect,2000)}}
+$('live').onclick=()=>{const b=$('live');if(b.dataset.on==='1'){b.dataset.on='0';b.textContent='Connect';if(sock){sock.onclose=null;sock.close();sock=null}tractor=null;$('livest').textContent='Not connected.'}
+ else{b.dataset.on='1';b.textContent='Disconnect';connect()}};
+function drawTractor(bind,lift){
+ const [ce,cn,cz]=ctr(),sc=Math.max(1,cam.dist/140),y0=groundY(tractor.e,tractor.n),x=tractor.e-ce,z=-(tractor.n-cn);
+ const fx=Math.sin(tractor.hd),fz=-Math.cos(tractor.hd),rx=-fz,rz=fx; // forward and right on the ground (x east, z = -north)
+ const W=1.3*sc,Lf=2.6*sc,Lb=1.6*sc,H=2.2*sc,o=[1,.55,.1],nose=[1,.1,.1];
+ const P=(f,r,u)=>[x+fx*f+rx*r,y0+u,z+fz*f+rz*r];
+ const c=[P(-Lb,-W,0),P(-Lb,W,0),P(Lf,W,0),P(Lf,-W,0),P(-Lb,-W,H),P(-Lb,W,H),P(Lf,W,H),P(Lf,-W,H)];
+ const T=[];const q=(a,b,cc,d,col)=>{for(const v of [a,b,cc,a,cc,d])T.push(...v,...col)};
+ q(c[4],c[5],c[6],c[7],o);q(c[0],c[1],c[5],c[4],o.map(v=>v*.8));q(c[3],c[2],c[6],c[7],o.map(v=>v*.8));
+ q(c[1],c[2],c[6],c[5],o.map(v=>v*.7));q(c[0],c[3],c[7],c[4],o.map(v=>v*.7));
+ const tip=P(Lf+3*sc,0,H*.5),a=P(Lf,-W*.8,H*.5),b=P(Lf,W*.8,H*.5),t=P(Lf,0,H*1.1);
+ for(const v of [a,b,tip,a,tip,t,b,tip,t])T.push(...v,...nose);
+ if(trail.length>1){const L=[];for(let i=1;i<trail.length;i++){const p=trail[i-1],q2=trail[i];
+  L.push(p[0]-ce,groundY(p[0],p[1]),-(p[1]-cn),1,1,.2,q2[0]-ce,groundY(q2[0],q2[1]),-(q2[1]-cn),1,1,.2)}
+  const ld=new Float32Array(L);gl.bindBuffer(gl.ARRAY_BUFFER,trBuf);gl.bufferData(gl.ARRAY_BUFFER,ld,gl.DYNAMIC_DRAW);nTr=ld.length/6;
+  groundY(tractor.e,tractor.n);gl.uniform1f(loc.lift,lift);bind(trBuf);gl.uniform1f(loc.r,0);gl.drawArrays(gl.LINES,0,nTr)}
+ gl.uniform1f(loc.lift,lift*0.6);const td=new Float32Array(T);gl.bindBuffer(gl.ARRAY_BUFFER,tkBuf);gl.bufferData(gl.ARRAY_BUFFER,td,gl.DYNAMIC_DRAW);
+ bind(tkBuf);gl.uniform1f(loc.r,0);gl.drawArrays(gl.TRIANGLES,0,td.length/6);gl.uniform1f(loc.lift,0);
+ if($('follow').checked){cam.tx+=(x-cam.tx)*0.15;cam.tz+=(z-cam.tz)*0.15;cam.ty+=(y0-cam.ty)*0.15}}
 requestAnimationFrame(draw);
 </script></body></html>
