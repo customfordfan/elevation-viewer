@@ -12,6 +12,11 @@ Drag to turn, right-drag or Shift-drag to slide, wheel or pinch to zoom, double-
 
 ## Live tractor
 
-Press **Connect** to watch the tractor from AgOpenWeb running on the same tablet (`localhost:5174`).
-The viewer only listens, like a second screen; it changes nothing in AgOpenWeb.
-Load the field's elevation file first so the tractor's position lines up with the map.
+The viewer looks for AgOpenWeb on the same computer by itself and connects when it finds it; there is no address to type.
+If the browser asks whether the page may reach this device or the local network, allow it.
+If AgOpenWeb is closed, the viewer keeps looking. **Disconnect** stops it.
+
+The viewer only watches. AgOpenWeb gives control to a screen that connects while nobody has it, so the viewer
+hands control back as soon as it connects. Open AgOpenWeb's own screen first, then the viewer.
+
+Load the field's elevation file so the tractor's position lines up with the map.

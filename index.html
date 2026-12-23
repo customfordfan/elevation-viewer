@@ -22,9 +22,10 @@ button{padding:6px 10px;margin:2px 4px 2px 0;border-radius:6px;border:0;backgrou
  <label><input type="checkbox" id="showgrid" checked> Guessed grid (blocks on a level floor)</label>
  <hr style="border:0;border-top:1px solid #456;margin:10px 0 4px">
  <b>Live tractor</b><br>
- <input id="host" value="localhost:5174" style="width:150px"> <button id="live">Connect</button>
+ <button id="live">Connect</button>
  <label><input type="checkbox" id="follow" checked> Follow the tractor</label>
  <div id="livest" style="color:#9ab">Not connected.</div>
+ <details><summary style="color:#9ab">Not found by itself?</summary><input id="host" placeholder="address, e.g. localhost:5174" style="width:190px"></details>
  <div id="info">Drag: turn. Right-drag / Shift-drag: slide. Wheel / pinch: zoom. Touch: one finger turns (or slides with the button), two fingers pinch and slide. Double-click: reset view.<br>Dots = recorded. Grid = guess.</div>
 </div>
 <div id="drop">Drop an elevation.csv here</div>
@@ -192,15 +193,34 @@ function onFrame(buf){const dv=new DataView(buf);if(dv.byteLength<33||dv.getUint
  if(!isFinite(e)||!isFinite(n))return;tractor={e,n,hd,sp};
  const last=trail[trail.length-1];if(!last||Math.hypot(e-last[0],n-last[1])>0.5){trail.push([e,n]);if(trail.length>1500)trail.shift()}
  $('livest').textContent=`Live: E ${e.toFixed(1)}, N ${n.toFixed(1)}, ${(sp*3.6).toFixed(1)} km/h`+(bounds&&(e<bounds.e0-100||e>bounds.e1+100||n<bounds.n0-100||n>bounds.n1+100)?' (outside this map: is it the same field?)':'')}
-function connect(){
- if(sock){sock.onclose=null;sock.close();sock=null}clearTimeout(retry);
- const host=$('host').value.trim();$('livest').textContent='Connecting to '+host+' …';
- try{sock=new WebSocket('ws://'+host+'/ws')}catch(x){$('livest').textContent='Could not open: '+x.message;return}
- sock.binaryType='arraybuffer';sock.onmessage=e=>{if(e.data instanceof ArrayBuffer)onFrame(e.data)};
- sock.onerror=()=>{$('livest').textContent='No connection to '+host+' (is AgOpenWeb running on this tablet?)'};
- sock.onclose=()=>{tractor=null;if($('live').dataset.on==='1')retry=setTimeout(connect,2000)}}
-$('live').onclick=()=>{const b=$('live');if(b.dataset.on==='1'){b.dataset.on='0';b.textContent='Connect';if(sock){sock.onclose=null;sock.close();sock=null}tractor=null;$('livest').textContent='Not connected.'}
- else{b.dataset.on='1';b.textContent='Disconnect';connect()}};
+// Finding AgOpenWeb on this computer: each address is tried in turn and taken only once an AgOpenWeb frame arrives.
+let found=null,waitS=2,timer=null; // found: the address in use; waitS: the wait before the next look, growing to 15 s
+const PORT=5174;
+function addresses(){const typed=$('host').value.trim().replace(/^\w+:\/\//,'').replace(/\/.*$/,'');
+ let last='';try{last=localStorage.getItem('agopenweb')||''}catch(x){}
+ const here=location.protocol==='http:'&&location.hostname?[location.hostname+':'+PORT]:[];
+ return [...new Set([typed&&(/:\d+$/.test(typed)?typed:typed+':'+PORT),last,'localhost:'+PORT,'127.0.0.1:'+PORT,...here].filter(Boolean))]}
+function hangUp(){clearTimeout(retry);clearTimeout(timer);found=null;tractor=null;
+ if(sock){sock.onopen=sock.onmessage=sock.onerror=sock.onclose=null;sock.close();sock=null}}
+function connect(){hangUp();$('livest').textContent='Looking for AgOpenWeb on this computer …';tryNext(addresses())}
+function tryNext(list){
+ if(!list.length){$('livest').textContent='AgOpenWeb not found on this computer. Still looking. If the browser asks, allow access to this device or local network.';
+  retry=setTimeout(connect,waitS*1000);waitS=Math.min(15,waitS*2);return}
+ const host=list[0],next=()=>{hangUp();tryNext(list.slice(1))};let s;
+ try{s=sock=new WebSocket('ws://'+host+'/ws')}catch(x){return next()} // an address the browser refuses
+ s.binaryType='arraybuffer';timer=setTimeout(next,30000); // long: the browser may be asking for permission
+ // AgOpenWeb gives control to whoever connects while nobody has it. This page only watches, so it hands control back at once.
+ s.onopen=()=>{s.send('control.release');clearTimeout(timer);timer=setTimeout(next,5000)};
+ s.onmessage=e=>{if(!(e.data instanceof ArrayBuffer)||!e.data.byteLength)return;
+  if(!found){const t=new Uint8Array(e.data)[0];if(t!==7&&t!==2)return; // 7: AgOpenWeb's greeting, 2: the tractor's place
+   found=host;waitS=2;clearTimeout(timer);try{localStorage.setItem('agopenweb',host)}catch(x){}
+   $('livest').textContent='Connected to AgOpenWeb. Waiting for the tractor …'}
+  onFrame(e.data)};
+ s.onclose=()=>{if(found){hangUp();$('livest').textContent='Lost AgOpenWeb. Looking for it again …';retry=setTimeout(connect,2000)}else next()}}
+function setLive(on){const b=$('live');b.dataset.on=on?'1':'0';b.textContent=on?'Disconnect':'Connect';waitS=2;
+ if(on)connect();else{hangUp();$('livest').textContent='Not connected.'}}
+$('live').onclick=()=>setLive($('live').dataset.on!=='1');
+$('host').onchange=()=>setLive(true);
 function drawTractor(bind,lift){
  const [ce,cn,cz]=ctr(),sc=Math.max(1,cam.dist/140),y0=groundY(tractor.e,tractor.n),x=tractor.e-ce,z=-(tractor.n-cn);
  const fx=Math.sin(tractor.hd),fz=-Math.cos(tractor.hd),rx=-fz,rz=fx; // forward and right on the ground (x east, z = -north)
@@ -220,4 +240,5 @@ function drawTractor(bind,lift){
  bind(tkBuf);gl.uniform1f(loc.r,0);gl.drawArrays(gl.TRIANGLES,0,td.length/6);gl.uniform1f(loc.lift,0);
  if($('follow').checked){cam.tx+=(x-cam.tx)*0.15;cam.tz+=(z-cam.tz)*0.15;cam.ty+=(y0-cam.ty)*0.15}}
 requestAnimationFrame(draw);
+setLive(true);
 </script></body></html>
